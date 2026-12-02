@@ -80,7 +80,7 @@ def obtener_base_gobierno_corporativo():
 
 
 # ==============================================================================
-# FUNCIONES AUXILIARES DE AUDITORÍA CUB
+# FUNCIONES AUXILIARES DE AUDITORÍA Y RECÁLCULO CUB
 # ==============================================================================
 def escribir_celda_segura(ws, fila, col, valor):
     for rango in ws.merged_cells.ranges:
@@ -208,17 +208,96 @@ def evaluar_intervalo(val, rango_str):
     return False
 
 
+def calcular_nuevo_resultado_cub(ws_val, hoja_modelo, delta_pts_ponderado):
+    """Recalcula el Puntaje Total, PI, Grado de Riesgo y % de Reserva a partir del cambio neto en puntos."""
+    pts_act = ws_val["G7"].value
+    pi_act = ws_val["G8"].value
+    sp_act = ws_val["G9"].value
+    res_act = ws_val["G10"].value
+    calif_act = str(ws_val["G11"].value or "N/A").strip()
+
+    if not isinstance(pts_act, (int, float)) or abs(delta_pts_ponderado) < 1e-6:
+        return {
+            "pts_act": pts_act,
+            "pts_nuevo": pts_act,
+            "pi_act": pi_act,
+            "pi_nuevo": pi_act,
+            "res_act": res_act,
+            "res_nuevo": res_act,
+            "calif_act": calif_act,
+            "calif_nuevo": calif_act,
+        }
+
+    pts_nuevo = round(float(pts_act) + delta_pts_ponderado, 4)
+
+    # Buscar tabla de Grados de Riesgo en la hoja para mapear el nuevo puntaje -> PI y Grado
+    pi_nuevo = pi_act
+    calif_nuevo = calif_act
+    fila_grado_header = None
+    col_grado_inicio = None
+
+    for r in range(1, 35):
+        for c in range(1, 15):
+            val_cel = str(ws_val.cell(r, c).value or "").strip().lower()
+            if val_cel in ["grado de riesgo", "calificación", "calificacion"]:
+                if "puntaje" in str(ws_val.cell(r, c + 1).value or "").lower() or "rango" in str(ws_val.cell(r, c + 1).value or "").lower():
+                    fila_grado_header = r
+                    col_grado_inicio = c
+                    break
+        if fila_grado_header:
+            break
+
+    if fila_grado_header and col_grado_inicio:
+        for r_g in range(fila_grado_header + 1, fila_grado_header + 25):
+            grado_txt = str(ws_val.cell(r_g, col_grado_inicio).value or "").strip()
+            rango_pts = str(ws_val.cell(r_g, col_grado_inicio + 1).value or "").strip()
+            pi_cel = ws_val.cell(r_g, col_grado_inicio + 2).value
+            if grado_txt and rango_pts and evaluar_intervalo(pts_nuevo, rango_pts):
+                calif_nuevo = grado_txt
+                if isinstance(pi_cel, (int, float)):
+                    pi_nuevo = float(pi_cel)
+                break
+
+    # Recalcular % Reserva (EI = PI * SP) si SP está disponible
+    res_nuevo = res_act
+    if isinstance(pi_nuevo, (int, float)) and isinstance(sp_act, (int, float)):
+        res_nuevo = round(float(pi_nuevo) * float(sp_act), 6)
+
+    return {
+        "pts_act": pts_act,
+        "pts_nuevo": pts_nuevo,
+        "pi_act": pi_act,
+        "pi_nuevo": pi_nuevo,
+        "res_act": res_act,
+        "res_nuevo": res_nuevo,
+        "calif_act": calif_act,
+        "calif_nuevo": calif_nuevo,
+    }
+
+
 def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_bytes=None, gob_extra_name=""):
     errores_llenado = []
     alertas_sin_impacto = []
     avisos_preventivos = []
+    delta_pts_ponderado_total = 0.0
 
-    def registrar_error(hoja, fila, col, nuevo_val, motivo):
+    def registrar_error(hoja, fila, col, nuevo_val, motivo, campo="", val_antes="", val_despues="", soporte="", delta_pond=0.0):
+        nonlocal delta_pts_ponderado_total
         for e in errores_llenado:
             if e["hoja"] == hoja and e["fila"] == fila and e["col"] == col and e["motivo"] == motivo:
                 return
+        delta_pts_ponderado_total += delta_pond
         errores_llenado.append({
-            "hoja": hoja, "fila": fila, "col": col, "nuevo_val": nuevo_val, "motivo": motivo
+            "hoja": hoja,
+            "fila": fila,
+            "col": col,
+            "nuevo_val": nuevo_val,
+            "motivo": motivo,
+            "campo": campo,
+            "val_antes": val_antes,
+            "val_despues": val_despues,
+            "soporte": soporte,
+            "delta_pond": delta_pond,
         })
 
     # 1. Leer archivos
@@ -256,11 +335,17 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
     sector_desde_codigo_excel = mapear_scian_a_sector_cub(codigo_excel_num)
 
     if not sector_excel:
-        registrar_error(hoja_modelo, 10, 3, sector_desde_codigo_excel or "Comercio", "[Celda C10] El campo 'Sector' está vacío.")
+        sec_sug = sector_desde_codigo_excel or "Comercio"
+        registrar_error(
+            hoja_modelo, 10, 3, sec_sug,
+            "[Celda C10] El campo 'Sector' está vacío.",
+            campo="C10 (Sector)", val_antes="(Vacío)", val_despues=sec_sug, soporte=f"SCIAN {codigo_excel_num}"
+        )
     elif sector_desde_codigo_excel and sector_excel.lower() != sector_desde_codigo_excel.lower():
         registrar_error(
             hoja_modelo, 10, 3, sector_desde_codigo_excel,
-            f"[Celda C10] Inconsistencia interna: en {celda_cod_ref} capturaste código '{codigo_excel_num}' ({sector_desde_codigo_excel}), pero en C10 seleccionaste '{sector_excel}'."
+            f"[Celda C10] Inconsistencia interna: en {celda_cod_ref} capturaste código '{codigo_excel_num}' ({sector_desde_codigo_excel}), pero en C10 seleccionaste '{sector_excel}'.",
+            campo="C10 (Sector)", val_antes=sector_excel, val_despues=sector_desde_codigo_excel, soporte=f"SCIAN {codigo_excel_num} ({celda_cod_ref})"
         )
     sector_activo = sector_excel
 
@@ -335,20 +420,29 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
         if meses_antig > 18:
             registrar_error(
                 hoja_modelo, None, None, None,
-                f"[Vigencia EEFF] El cierre financiero ({fecha_periodo_res}) tiene {meses_antig} meses de antigüedad (máximo CUB: 18 meses)."
+                f"[Vigencia EEFF] El cierre financiero ({fecha_periodo_res}) tiene {meses_antig} meses de antigüedad (máximo CUB: 18 meses).",
+                campo="Vigencia EEFF", val_antes=fecha_periodo_res, val_despues="Requiere cierre < 18 meses", soporte="Normativa CUB"
             )
 
     udi_modelo = float(ws_val["G19"].value or 0)
     if ventas_vac is not None and udi_modelo > 0:
         ventas_udis = ventas_vac / udi_modelo
         if ventas_udis < 14000 and "Corporativos" in hoja_modelo:
-            registrar_error(hoja_modelo, None, None, None, f"[Anexo Incorrecto] Ventas equivalen a {ventas_udis:,.2f} miles de UDIs (<14M). Debe usarse 'Pymes(Anexo 21)'.")
+            registrar_error(
+                hoja_modelo, None, None, None,
+                f"[Anexo Incorrecto] Ventas equivalen a {ventas_udis:,.2f} miles de UDIs (<14M). Debe usarse 'Pymes(Anexo 21)'.",
+                campo="Pestaña Normativa", val_antes="Corporativos (Anexo 22)", val_despues="Pymes (Anexo 21)", soporte=f"{ventas_udis:,.2f} miles UDIs"
+            )
             if "Pymes(Anexo 21)" in wb_pre_val.sheetnames:
                 hoja_modelo = "Pymes(Anexo 21)"
                 ws_val = wb_pre_val[hoja_modelo]
                 ws_form = wb_pre_form[hoja_modelo]
         elif ventas_udis >= 14000 and "Pymes" in hoja_modelo:
-            registrar_error(hoja_modelo, None, None, None, f"[Anexo Incorrecto] Ventas equivalen a {ventas_udis:,.2f} miles de UDIs (>=14M). Debe usarse 'Corporativos(Anexo 22)'.")
+            registrar_error(
+                hoja_modelo, None, None, None,
+                f"[Anexo Incorrecto] Ventas equivalen a {ventas_udis:,.2f} miles de UDIs (>=14M). Debe usarse 'Corporativos(Anexo 22)'.",
+                campo="Pestaña Normativa", val_antes="Pymes (Anexo 21)", val_despues="Corporativos (Anexo 22)", soporte=f"{ventas_udis:,.2f} miles UDIs"
+            )
             if "Corporativos(Anexo 22)" in wb_pre_val.sheetnames:
                 hoja_modelo = "Corporativos(Anexo 22)"
                 ws_val = wb_pre_val[hoja_modelo]
@@ -361,10 +455,18 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
             dice_menor_54 = "menores a 54" in c14_val.lower()
             if es_grande_real and not dice_mayor_54:
                 val_corr_c14 = "Ventas Netas anuales mayores o iguales a 54 millones de UDIS"
-                registrar_error(hoja_modelo, 14, 3, val_corr_c14, f"[Celda C14] Debe ser '{val_corr_c14}' ({ventas_udis:,.2f} miles de UDIs >= 54M).")
+                registrar_error(
+                    hoja_modelo, 14, 3, val_corr_c14,
+                    f"[Celda C14] Debe ser '{val_corr_c14}' ({ventas_udis:,.2f} miles de UDIs >= 54M).",
+                    campo="C14 (Tamaño Ventas)", val_antes=c14_val, val_despues=val_corr_c14, soporte=f"{ventas_udis:,.2f} miles UDIs"
+                )
             elif not es_grande_real and not dice_menor_54:
                 val_corr_c14 = "Ventas Netas anuales menores a 54 millones de UDIS"
-                registrar_error(hoja_modelo, 14, 3, val_corr_c14, f"[Celda C14] Debe ser '{val_corr_c14}' ({ventas_udis:,.2f} miles de UDIs < 54M).")
+                registrar_error(
+                    hoja_modelo, 14, 3, val_corr_c14,
+                    f"[Celda C14] Debe ser '{val_corr_c14}' ({ventas_udis:,.2f} miles de UDIs < 54M).",
+                    campo="C14 (Tamaño Ventas)", val_antes=c14_val, val_despues=val_corr_c14, soporte=f"{ventas_udis:,.2f} miles UDIs"
+                )
 
     # 5. Validar Vigencia Buró, Factor 1-A y Factor 1-B
     meses_es = {
@@ -387,7 +489,8 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
         if dias_buro > 92:
             registrar_error(
                 hoja_modelo, None, None, None,
-                f"[Vigencia Buró] La consulta del Buró ({fecha_buro_dt.strftime('%Y-%m-%d')}) tiene {dias_buro} días de antigüedad (excede los 3 meses permitidos)."
+                f"[Vigencia Buró] La consulta del Buró ({fecha_buro_dt.strftime('%Y-%m-%d')}) tiene {dias_buro} días de antigüedad (excede los 3 meses permitidos).",
+                campo="Vigencia Buró", val_antes=fecha_buro_dt.strftime("%d/%m/%Y"), val_despues="Consulta nueva requerida", soporte="Normativa CUB (92 días)"
             )
 
     def extraer_metrica_buro(nombre_campo):
@@ -414,6 +517,8 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
             r_t += 1
         return mejor_op, mejor_pts
 
+    peso_cuant = 0.85 if ("Corporativos" in hoja_modelo and ventas_udis >= 54000) else 1.0
+
     if col_sector_inicio:
         col_rango, col_sel, col_pts = col_sector_inicio, col_sector_inicio + 3, col_sector_inicio + 4
         letra_sel = openpyxl.utils.get_column_letter(col_sel)
@@ -422,18 +527,24 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
         fila_1a_nbk = 35 if "Corporativos" in hoja_modelo else 34
         sel_bk = str(ws_val.cell(fila_1a_bk, col_sel).value or "").strip()
         sel_nbk = str(ws_val.cell(fila_1a_nbk, col_sel).value or "").strip()
+        pts_act_bk = ws_val.cell(fila_1a_bk, col_pts).value
+        pts_act_nbk = ws_val.cell(fila_1a_nbk, col_pts).value
         mejor_bk, pts_bk = obtener_mejor_opcion_tabla(fila_1a_bk, col_rango)
         mejor_nbk, pts_nbk = obtener_mejor_opcion_tabla(fila_1a_nbk, col_rango)
 
         if total_cred_bancarios > 0 and bk_sat == 1.0 and mejor_bk and sel_bk != mejor_bk:
+            dp_bk = ((pts_bk - float(pts_act_bk)) * peso_cuant) if isinstance(pts_act_bk, (int, float)) else 0.0
             registrar_error(
                 hoja_modelo, fila_1a_bk, col_sel, mejor_bk,
-                f"[Celda {letra_sel}{fila_1a_bk}] Factor 1-A Bancos tiene '{sel_bk}', debe ser '{mejor_bk}' ({pts_bk} pts) conforme a Buró (BK12_PCT_SAT = 1)."
+                f"[Celda {letra_sel}{fila_1a_bk}] Factor 1-A Bancos tiene '{sel_bk}', debe ser '{mejor_bk}' ({pts_bk} pts) conforme a Buró (BK12_PCT_SAT = 1).",
+                campo=f"{letra_sel}{fila_1a_bk} (1-A Bancos)", val_antes=sel_bk, val_despues=mejor_bk, soporte="Buró BK12_PCT_SAT = 1", delta_pond=dp_bk
             )
         if nbk_num > 0 and nbk_sat == 1.0 and mejor_nbk and sel_nbk != mejor_nbk:
+            dp_nbk = ((pts_nbk - float(pts_act_nbk)) * peso_cuant) if isinstance(pts_act_nbk, (int, float)) else 0.0
             registrar_error(
                 hoja_modelo, fila_1a_nbk, col_sel, mejor_nbk,
-                f"[Celda {letra_sel}{fila_1a_nbk}] Factor 1-A No Bancos tiene '{sel_nbk}', debe ser '{mejor_nbk}' ({pts_nbk} pts) conforme a Buró (NBK12_PCT_SAT = 1)."
+                f"[Celda {letra_sel}{fila_1a_nbk}] Factor 1-A No Bancos tiene '{sel_nbk}', debe ser '{mejor_nbk}' ({pts_nbk} pts) conforme a Buró (NBK12_PCT_SAT = 1).",
+                campo=f"{letra_sel}{fila_1a_nbk} (1-A No Bancos)", val_antes=sel_nbk, val_despues=mejor_nbk, soporte="Buró NBK12_PCT_SAT = 1", delta_pond=dp_nbk
             )
         if "Pymes" in hoja_modelo and bk_qcra is not None:
             fila_1a_qcra = 40
@@ -442,7 +553,8 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
             if sel_qcra.lower() != esperado_qcra.lower():
                 registrar_error(
                     hoja_modelo, fila_1a_qcra, col_sel, esperado_qcra,
-                    f"[Celda {letra_sel}{fila_1a_qcra}] Factor 1-A Quitas/Reestructuras tiene '{sel_qcra}', debe ser '{esperado_qcra}' (BK12_IND_QCRA = '{bk_qcra}')."
+                    f"[Celda {letra_sel}{fila_1a_qcra}] Factor 1-A Quitas/Reestructuras tiene '{sel_qcra}', debe ser '{esperado_qcra}' (BK12_IND_QCRA = '{bk_qcra}').",
+                    campo=f"{letra_sel}{fila_1a_qcra} (1-A Quitas)", val_antes=sel_qcra, val_despues=esperado_qcra, soporte=f"Buró BK12_IND_QCRA = {bk_qcra}"
                 )
 
         filas_1b = [44, 50] if "Corporativos" in hoja_modelo else [48, 53, 54]
@@ -455,9 +567,11 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                 pts_act_1b = ws_val.cell(r_1b, col_pts).value
                 coord_1b = f"{letra_sel}{r_1b}"
                 if mejor_op_1b and sel_1b != mejor_op_1b and pts_act_1b != mejor_pts_1b:
+                    dp_1b = ((mejor_pts_1b - float(pts_act_1b)) * peso_cuant) if isinstance(pts_act_1b, (int, float)) else 0.0
                     registrar_error(
                         hoja_modelo, r_1b, col_sel, mejor_op_1b,
-                        f"[Celda {coord_1b}] Factor 1-B ('{nom_ind}') tiene '{sel_1b}' ({pts_act_1b} pts), debe ser '{mejor_op_1b}' ({mejor_pts_1b} pts) por política de precalificación."
+                        f"[Celda {coord_1b}] Factor 1-B ('{nom_ind}') tiene '{sel_1b}' ({pts_act_1b} pts), debe ser '{mejor_op_1b}' ({mejor_pts_1b} pts) por política de precalificación.",
+                        campo=f"{coord_1b} ({nom_ind})", val_antes=sel_1b, val_despues=mejor_op_1b, soporte="Política Precalificación CUB", delta_pond=dp_1b
                     )
 
     # 6. Validar Gobierno Corporativo (Base OnBase + Respaldos .tif / .html)
@@ -511,7 +625,8 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                 if (meses_gob > 18 or (pd.notna(dias_rest) and float(dias_rest) < 0)) and not gob_extra_bytes:
                     registrar_error(
                         hoja_modelo, None, None, None,
-                        f"[Gobierno Corporativo VENCIDO] El cuestionario en OnBase fue emitido el {fecha_str_gob} (venció el {fecha_venc_str}, supera los 18 meses CUB); requiere actualización."
+                        f"[Gobierno Corporativo VENCIDO] El cuestionario en OnBase fue emitido el {fecha_str_gob} (venció el {fecha_venc_str}, supera los 18 meses CUB); requiere actualización.",
+                        campo="Vigencia OnBase", val_antes=fecha_str_gob, val_despues="Actualización requerida (>18 meses)", soporte="OnBase CUB"
                     )
                 elif not (meses_gob > 18 or (pd.notna(dias_rest) and float(dias_rest) < 0)):
                     encontrado_vigente_en_base = True
@@ -623,21 +738,35 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                 p_act = pts_cualitativo(fila_q, val_act_q)
                 p_esp = pts_cualitativo(fila_q, val_esp_q)
                 efecto_txt = ""
+                dp_q_pond = 0.0
                 if p_act is not None and p_esp is not None:
                     diff_p = p_esp - p_act
+                    dp_q_pond = diff_p * 0.15
                     signo = "+" if diff_p > 0 else ""
                     efecto_txt = f" | {'Sube' if diff_p > 0 else 'Baja'} de {p_act} a {p_esp} pts ({signo}{diff_p} pts)"
                 msg = f"[Celda F{fila_q}] ({nom_q}): Tiene '{val_act_q}', debe ser '{val_esp_q}' ({dato_q}{efecto_txt})."
-                registrar_error(hoja_modelo, fila_q, 6, val_esp_q, msg)
+                registrar_error(
+                    hoja_modelo, fila_q, 6, val_esp_q, msg,
+                    campo=f"F{fila_q} ({nom_q})", val_antes=val_act_q, val_despues=val_esp_q,
+                    soporte=f"OnBase ({dato_q}{efecto_txt})", delta_pond=dp_q_pond
+                )
 
     # 7. Validar Etapa 1 (C11), Línea (C7) y Factor 1-C (Corporativos)
     etapa_val = str(ws_val["C11"].value or "").strip()
     if etapa_val and "etapa 1" not in etapa_val.lower():
-        registrar_error(hoja_modelo, 11, 3, "Etapa 1", f"[Celda C11] Dice '{etapa_val}'. Para precalificaciones debe ser 'Etapa 1'.")
+        registrar_error(
+            hoja_modelo, 11, 3, "Etapa 1",
+            f"[Celda C11] Dice '{etapa_val}'. Para precalificaciones debe ser 'Etapa 1'.",
+            campo="C11 (Etapa)", val_antes=etapa_val, val_despues="Etapa 1", soporte="Normativa Precalificación"
+        )
 
     linea_c7 = float(ws_val["C7"].value or 0)
     if linea_c7 <= 0:
-        registrar_error(hoja_modelo, 7, 3, None, "[Celda C7] El Monto de la Línea solicitada está en 0.")
+        registrar_error(
+            hoja_modelo, 7, 3, None,
+            "[Celda C7] El Monto de la Línea solicitada está en 0.",
+            campo="C7 (Monto Línea)", val_antes="0", val_despues="Capturar monto", soporte="Validación General"
+        )
 
     if "Corporativos" in hoja_modelo:
         hoja_bal_gral = next(
@@ -689,6 +818,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                 col_num = col_rango_1c - 2
                 col_nombre = col_rango_1c - 1
                 col_sel_1c = col_rango_1c + 3
+                col_pts_1c = col_rango_1c + 4
                 col_calc_1c = col_rango_1c + 6
                 col_insumo = col_rango_1c + 7
                 col_etiqueta = col_insumo + 1
@@ -763,6 +893,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                     r_limite_sig = filas_indicadores_1c[idx + 1] if (idx + 1) < len(filas_indicadores_1c) else fila_fin_1c
                     fila_sel = r_ind if ws_val.cell(r_ind, col_sel_1c).value is not None else (r_ind + 1)
                     sel_actual = str(ws_val.cell(fila_sel, col_sel_1c).value or "").strip()
+                    pts_act_1c = ws_val.cell(fila_sel, col_pts_1c).value
 
                     fila_f, formula_excel = None, ""
                     for f_cand in range(r_ind, r_limite_sig):
@@ -781,11 +912,12 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                             val_calc = float(val_raw) if isinstance(val_raw, (int, float)) else None
 
                     if val_calc is not None:
-                        rango_esperado = None
+                        rango_esperado, pts_esp_1c = None, None
                         for r_tab in range(r_ind, r_limite_sig):
                             val_r = ws_val.cell(r_tab, col_rango_1c).value
                             if val_r is not None and evaluar_intervalo(val_calc, str(val_r)):
                                 rango_esperado = str(val_r).strip()
+                                pts_esp_1c = ws_val.cell(r_tab, col_rango_1c + 1).value
                                 break
 
                         coord_sel = f"{openpyxl.utils.get_column_letter(col_sel_1c)}{fila_sel}"
@@ -794,9 +926,12 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
 
                         if rango_esperado and sel_actual != rango_esperado:
                             indicadores_con_error.add(r_ind)
+                            dp_1c = ((float(pts_esp_1c) - float(pts_act_1c)) * peso_cuant) if isinstance(pts_esp_1c, (int, float)) and isinstance(pts_act_1c, (int, float)) else 0.0
                             registrar_error(
                                 hoja_modelo, fila_sel, col_sel_1c, rango_esperado,
-                                f"[Celda {coord_sel}] '{nombre_ind}': Cálculo = {val_fmt}. Tiene '{sel_actual}', debe ser '{rango_esperado}'."
+                                f"[Celda {coord_sel}] '{nombre_ind}': Cálculo = {val_fmt}. Tiene '{sel_actual}', debe ser '{rango_esperado}'.",
+                                campo=f"{coord_sel} ({nombre_ind})", val_antes=sel_actual, val_despues=rango_esperado,
+                                soporte=f"Cálculo EEFF = {val_fmt}", delta_pond=dp_1c
                             )
 
                 for d in discrepancias_insumos:
@@ -808,7 +943,9 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                     else:
                         registrar_error(
                             hoja_modelo, d["fila"], d["col"], round(d["val_v"], 2),
-                            f"[Celda {d['coord']}] Insumo '{d['etiqueta']}' tiene '{d['val_excel']:,.2f}', debe ser '{d['val_v']:,.2f}' ({d['ref']})."
+                            f"[Celda {d['coord']}] Insumo '{d['etiqueta']}' tiene '{d['val_excel']:,.2f}', debe ser '{d['val_v']:,.2f}' ({d['ref']}).",
+                            campo=f"{d['coord']} ({d['etiqueta']})", val_antes=f"{d['val_excel']:,.2f}",
+                            val_despues=f"{d['val_v']:,.2f}", soporte=d["ref"]
                         )
 
     # Generar archivo corregido en memoria
@@ -822,15 +959,13 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
         wb_salida.save(buf)
         excel_corregido_bytes = buf.getvalue()
 
-    calif_actual = str(ws_val["G11"].value or "N/A").strip()
-    res_actual_val = ws_val["G10"].value
-    res_actual_txt = f"{float(res_actual_val)*100:.2f}%" if isinstance(res_actual_val, (int, float)) else str(res_actual_val or "N/A")
+    resumen_calif = calcular_nuevo_resultado_cub(ws_val, hoja_modelo, delta_pts_ponderado_total)
 
     return {
         "nombre_cliente": nombre_cliente,
         "hoja_modelo": hoja_modelo,
-        "calif": calif_actual,
-        "reserva": res_actual_txt,
+        "resumen_calif": resumen_calif,
+        "delta_pond": round(delta_pts_ponderado_total, 2),
         "errores": errores_llenado,
         "avisos_preventivos": avisos_preventivos,
         "alertas_sin_impacto": list(dict.fromkeys(alertas_sin_impacto)),
@@ -892,7 +1027,7 @@ if st.button("🔍 Validar mi Precalificación", type="primary", use_container_w
             )
 
 # ==============================================================================
-# RESULTADOS Y BOTÓN DE BORRADO DE MEMORIA
+# RESULTADOS CON TARJETAS CORREGIDAS Y PESTAÑAS DE BITÁCORA
 # ==============================================================================
 res = st.session_state["resultado_auditoria"]
 if res:
@@ -902,70 +1037,95 @@ if res:
         st.divider()
         st.subheader(f"🏢 {res['nombre_cliente']}")
 
+        rc = res["resumen_calif"]
+        errores = res["errores"]
+
+        calif_act = rc["calif_act"]
+        calif_nva = rc["calif_nuevo"]
+        res_act_txt = f"{float(rc['res_act'])*100:.2f}%" if isinstance(rc["res_act"], (int, float)) else str(rc["res_act"] or "N/A")
+        res_nva_txt = f"{float(rc['res_nuevo'])*100:.2f}%" if isinstance(rc["res_nuevo"], (int, float)) else str(rc["res_nuevo"] or "N/A")
+        pi_act_txt = f"{float(rc['pi_act'])*100:.2f}%" if isinstance(rc["pi_act"], (int, float)) else "N/A"
+        pi_nva_txt = f"{float(rc['pi_nuevo'])*100:.2f}%" if isinstance(rc["pi_nuevo"], (int, float)) else "N/A"
+
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Pestaña CUB", res["hoja_modelo"])
-        m2.metric("Calificación (Archivo)", res["calif"])
-        m3.metric("% Reserva (Archivo)", res["reserva"])
-        m4.metric("Correcciones Requeridas", len(res["errores"]))
+        m2.metric(
+            "Calificación Correcta",
+            calif_nva,
+            delta=f"Antes: {calif_act}" if calif_nva != calif_act else "Sin cambio",
+            delta_color="off",
+        )
+        m3.metric(
+            "% Reserva Correcta",
+            res_nva_txt,
+            delta=f"Antes: {res_act_txt}" if res_nva_txt != res_act_txt else "Sin cambio",
+            delta_color="off",
+        )
+        m4.metric("Ajustes Aplicados", len(errores))
 
         for av in res["avisos_preventivos"]:
             st.warning(f"⚠️ **{av}**")
 
-        errores = res["errores"]
-        if not errores:
-            st.success("✅ **¡Precalificación aprobada!** Todos los campos y rangos coinciden con la documentación soporte.")
-        else:
-            st.error(f"❌ **Se detectaron {len(errores)} punto(s) por corregir antes de enviar:**")
+        tab_resumen, tab_detalle = st.tabs([
+            "📊 Resultado Correcto y Descarga",
+            f"🔍 Bitácora de Correcciones ({len(errores)})",
+        ])
 
-            errores_onbase = [e for e in errores if e.get("fila") in [103, 108, 112, 117]]
-            otros_errores = [e for e in errores if e.get("fila") not in [103, 108, 112, 117]]
+        with tab_resumen:
+            if not errores:
+                st.success(
+                    f"✅ **¡Precalificación aprobada!** Todos los campos coinciden con la documentación soporte. "
+                    f"Calificación final: **{calif_nva}** | PI: **{pi_nva_txt}** | Reserva: **{res_nva_txt}**."
+                )
+            else:
+                signo_p = "+" if res["delta_pond"] > 0 else ""
+                pts_act_f = f"{float(rc['pts_act']):.2f}" if isinstance(rc["pts_act"], (int, float)) else "N/A"
+                pts_nvo_f = f"{float(rc['pts_nuevo']):.2f}" if isinstance(rc["pts_nuevo"], (int, float)) else "N/A"
 
-            if otros_errores:
-                st.markdown("#### 📌 Ajustes Generales y Cuantitativos")
-                for idx_e, e in enumerate(otros_errores, 1):
-                    st.markdown(f"{idx_e}. {e['motivo']}")
-
-            if errores_onbase:
-                f_ob = res["fecha_str_gob"] or "vigente"
-                st.markdown(f"#### 📋 Ajustes según Cuestionario de Gobierno Corporativo (OnBase — emitido el {f_ob})")
-                delta_total_q = 0
-                for e in errores_onbase:
-                    celda_q = f"F{e['fila']}"
-                    m_det = re.search(r"\(([^)]+)\): Tiene '([^']*)', debe ser '([^']*)' \(([^)]+)\)", e["motivo"])
-                    if m_det:
-                        nom_c, act_c, esp_c, info_c = m_det.groups()
-                        st.markdown(f"* **Celda `{celda_q}` ({nom_c}):** Tiene `{act_c}` $\rightarrow$ Debe ser `{esp_c}` *({info_c})*.")
-                        m_dp = re.search(r"\(([+-]\d+) pts\)", info_c)
-                        if m_dp:
-                            delta_total_q += int(m_dp.group(1))
-                    else:
-                        st.markdown(f"* {e['motivo']}")
-
-                if delta_total_q != 0:
-                    efecto_ponderado = round(delta_total_q * 0.15, 2)
-                    signo_tot = "+" if delta_total_q > 0 else ""
-                    signo_pond = "+" if efecto_ponderado > 0 else ""
-                    tendencia = "reduciendo" if efecto_ponderado > 0 else "incrementando"
-                    st.info(
-                        f"**Impacto neto:** **{signo_tot}{delta_total_q} pts** cualitativos "
-                        f"(**{signo_pond}{efecto_ponderado} pts** en el Puntaje Total ponderado al 15%), "
-                        f"{tendencia} la PI y el % de reserva."
-                    )
-
-            if res["excel_bytes"]:
-                nombre_limpio = re.sub(r'[\\/*?:"<>|]', "", res["nombre_cliente"]).strip()
-                st.download_button(
-                    label="⬇️ Descargar Modelo de Precalificación Corregido (.xlsx)",
-                    data=res["excel_bytes"],
-                    file_name=f"Modelo Precalificación - {nombre_limpio} (Corregido).xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
+                st.info(
+                    f"📌 **Resultado después de correcciones ({len(errores)} ajuste(s)):**\n\n"
+                    f"* **Puntaje Total:** `{pts_act_f}` → **`{pts_nvo_f} pts`** ({signo_p}{res['delta_pond']} pts netos)\n"
+                    f"* **Calificación CUB:** `{calif_act}` → **`{calif_nva}`**\n"
+                    f"* **Probabilidad de Incumplimiento (PI):** `{pi_act_txt}` → **`{pi_nva_txt}`**\n"
+                    f"* **Porcentaje de Reserva:** `{res_act_txt}` → **`{res_nva_txt}`**"
                 )
 
-        if res["alertas_sin_impacto"]:
-            with st.expander(f"ℹ️ Ver {len(res['alertas_sin_impacto'])} observación(es) preventiva(s) sin impacto en calificación"):
-                for al in res["alertas_sin_impacto"]:
-                    st.write(f"• {al}")
+                if res["excel_bytes"]:
+                    nombre_limpio = re.sub(r'[\\/*?:"<>|]', "", res["nombre_cliente"]).strip()
+                    st.download_button(
+                        label="⬇️ Descargar Modelo de Precalificación Corregido (.xlsx)",
+                        data=res["excel_bytes"],
+                        file_name=f"Modelo Precalificación - {nombre_limpio} (Corregido).xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                    )
+
+        with tab_detalle:
+            if not errores:
+                st.success("✅ No se encontraron errores que corregir en el expediente.")
+            else:
+                df_bitacora = pd.DataFrame([
+                    {
+                        "Celda / Campo": e["campo"] or f"Fila {e['fila']}",
+                        "Valor Capturado (Antes)": e["val_antes"],
+                        "Valor Corregido (Después)": e["val_despues"],
+                        "Soporte Documental": e["soporte"],
+                    }
+                    for e in errores
+                ])
+                st.dataframe(df_bitacora, use_container_width=True, hide_index=True)
+
+                errores_onbase = [e for e in errores if e.get("fila") in [103, 108, 112, 117]]
+                if errores_onbase:
+                    f_ob = res["fecha_str_gob"] or "vigente"
+                    st.markdown(f"#### 📋 Detalle Cuestionario de Gobierno Corporativo (OnBase — emitido el {f_ob})")
+                    for e in errores_onbase:
+                        st.markdown(f"* **{e['campo']}:** `{e['val_antes']}` → `{e['val_despues']}` *({e['soporte']})*")
+
+            if res["alertas_sin_impacto"]:
+                with st.expander(f"ℹ️ Ver {len(res['alertas_sin_impacto'])} observación(es) preventiva(s) sin impacto en calificación"):
+                    for al in res["alertas_sin_impacto"]:
+                        st.write(f"• {al}")
 
     st.divider()
     st.button(
