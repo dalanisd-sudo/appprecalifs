@@ -1,7 +1,6 @@
 import io
 import os
 import re
-import tempfile
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 
@@ -9,6 +8,13 @@ import openpyxl
 import pandas as pd
 import pypdf
 import streamlit as st
+
+try:
+    import pytesseract
+    from PIL import Image, ImageSequence
+    OCR_DISPONIBLE = True
+except Exception:
+    OCR_DISPONIBLE = False
 
 # ==============================================================================
 # CONFIGURACIÓN DE PÁGINA Y ESTADO DE SESIÓN
@@ -107,6 +113,22 @@ def mapear_scian_a_sector_cub(codigo):
     return None
 
 
+def detectar_tipo_cambio_vaciado(wb_vac):
+    """Busca automáticamente el tipo de cambio en la Carátula o Edo. Res. si el vaciado viene en USD."""
+    for hoja_n in ["Carátula", "Edo. Res.", "Bal. Gral."]:
+        if hoja_n in wb_vac.sheetnames:
+            ws_t = wb_vac[hoja_n]
+            for r in range(1, 35):
+                for c in range(1, 15):
+                    lbl = str(ws_t.cell(r, c).value or "").lower()
+                    if any(k in lbl for k in ["tipo de cambio", "t.c.", "tc cierre", "paridad"]):
+                        for c_adj in [c + 1, c + 2, c + 3]:
+                            val_adj = ws_t.cell(r, c_adj).value
+                            if isinstance(val_adj, (int, float)) and 12.0 <= float(val_adj) <= 30.0:
+                                return float(val_adj)
+    return 20.0
+
+
 def convertir_vaciado_pdf_a_workbook(bytes_pdf):
     wb_virtual = openpyxl.Workbook()
     ws_res = wb_virtual.active
@@ -186,7 +208,7 @@ def evaluar_intervalo(val, rango_str):
     return False
 
 
-def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, tc_usd=20.0, html_gob_extra=None):
+def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_bytes=None, gob_extra_name=""):
     errores_llenado = []
     alertas_sin_impacto = []
     avisos_preventivos = []
@@ -242,7 +264,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, tc_usd=20.0
         )
     sector_activo = sector_excel
 
-    # 4. Validar Ventas Netas, Vigencia EEFF y Tamaño en UDIs
+    # 4. Validar Ventas Netas, Vigencia EEFF y Tamaño en UDIs (con detección automática de USD)
     hoja_edo_res = next(
         (wb_vac[h] for h in wb_vac.sheetnames if h.strip().lower() in ["edo. res.", "edo res", "estado de resultados", "resultados"]),
         None,
@@ -267,6 +289,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, tc_usd=20.0
 
     factor_conv = 1.0
     if es_usd:
+        tc_usd = detectar_tipo_cambio_vaciado(wb_vac)
         factor_conv = tc_usd if es_miles else (tc_usd / 1000.0)
     elif es_pesos_enteros:
         factor_conv = 1.0 / 1000.0
@@ -437,7 +460,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, tc_usd=20.0
                         f"[Celda {coord_1b}] Factor 1-B ('{nom_ind}') tiene '{sel_1b}' ({pts_act_1b} pts), debe ser '{mejor_op_1b}' ({mejor_pts_1b} pts) por política de precalificación."
                     )
 
-    # 6. Validar Gobierno Corporativo (Base OnBase + Respaldos)
+    # 6. Validar Gobierno Corporativo (Base OnBase + Respaldos .tif / .html)
     def pts_cualitativo(fila_ini, texto_op):
         if not texto_op:
             return None
@@ -535,12 +558,27 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, tc_usd=20.0
                             opcion_acc_esperada = "Un solo grupo o persona tiene menos del 10% de la tenencia accionaria."
                         evidencia_acc = f"participación mayoritaria: {pct_a:.0f}%"
 
-        # Respaldo con .html si se cargó en casos nuevos
-        if html_gob_extra:
-            html_txt = html_gob_extra.decode("utf-8", errors="ignore")
-            m_f_h = re.search(r"Fecha\s+Documento[^<]*</[^>]+>\s*<[^>]+>(\d{2}/\d{2}/\d{4})", html_txt, re.IGNORECASE)
-            if m_f_h:
-                fecha_str_gob = m_f_h.group(1)
+        # Respaldo con .tif o .html si el cuestionario se cargó hoy
+        if gob_extra_bytes:
+            if gob_extra_name.lower().endswith((".tif", ".tiff")) and OCR_DISPONIBLE:
+                with Image.open(io.BytesIO(gob_extra_bytes)) as img_gob:
+                    texto_tif_gob = "\n".join(
+                        pytesseract.image_to_string(frame.convert("L"), lang="spa")
+                        for frame in ImageSequence.Iterator(img_gob)
+                    )
+                if not fecha_str_gob:
+                    fecha_str_gob = datetime.now().strftime("%d/%m/%Y")
+                if not opcion_gob_esperada and re.search(r"consejo de administraci[oó]n|administrador [uú]nico|comisario|asamblea", texto_tif_gob, re.IGNORECASE):
+                    opcion_gob_esperada = "La estructura organizacional está alineada con los objetivos del negocio y el entorno de control interno es sólido."
+                    evidencia_gob = "acreditado en cuestionario .tif cargado hoy"
+                if not opcion_acc_esperada and re.search(r"([3-9][4-9]|[4-9]\d|100)\s*%", texto_tif_gob):
+                    opcion_acc_esperada = "Un solo grupo o persona tiene más del 33% de la tenencia accionaria."
+                    evidencia_acc = "participación >33% en cuestionario .tif cargado hoy"
+            else:
+                html_txt = gob_extra_bytes.decode("utf-8", errors="ignore")
+                m_f_h = re.search(r"Fecha\s+Documento[^<]*</[^>]+>\s*<[^>]+>(\d{2}/\d{2}/\d{4})", html_txt, re.IGNORECASE)
+                if m_f_h:
+                    fecha_str_gob = m_f_h.group(1)
 
         if not opcion_aud_esperada and es_dictaminado:
             opcion_aud_esperada = "Estados financieros auditados durante los 2 últimos años."
@@ -795,7 +833,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, tc_usd=20.0
 
 
 # ==============================================================================
-# INTERFAZ VISUAL MINIMALISTA PARA EL ANALISTA (SOLO 3 DOCUMENTOS OBLIGATORIOS)
+# INTERFAZ VISUAL MINIMALISTA PARA EL ANALISTA (SOLO 3 DOCUMENTOS)
 # ==============================================================================
 st.title("🛡️ Autocontrol de Precalificación (CUB)")
 st.caption("🔒 **Privacidad garantizada:** Los archivos se procesan exclusivamente en memoria temporal y se eliminan al limpiar la sesión.")
@@ -821,17 +859,12 @@ with col3:
         key=f"pre_{k}",
     )
 
-# Criterios especiales ocultos por defecto para no complicar la pantalla
-with st.expander("⚙️ Criterios especiales (solo abrir si los EEFF están en dólares o el cliente es nuevo en OnBase)"):
-    col_e1, col_e2 = st.columns(2)
-    with col_e1:
-        tc_usd = st.number_input("Tipo de Cambio USD", min_value=1.0, max_value=100.0, value=20.0, step=0.1)
-    with col_e2:
-        file_gob_nuevo = st.file_uploader(
-            "Cuestionario OnBase recién cargado hoy (.html)",
-            type=["html", "htm"],
-            key=f"gob_{k}",
-        )
+with st.expander("➕ Cuestionario Gobierno Corporativo OnBase (solo si se subió hoy y aún no aparece en la base)"):
+    file_gob_nuevo = st.file_uploader(
+        "Cuestionario OnBase (.tif / .html)",
+        type=["tif", "tiff", "html", "htm"],
+        key=f"gob_{k}",
+    )
 
 st.markdown("")
 if st.button("🔍 Validar mi Precalificación", type="primary", use_container_width=True):
@@ -839,14 +872,15 @@ if st.button("🔍 Validar mi Precalificación", type="primary", use_container_w
         st.error("⚠️ Sube los 3 documentos obligatorios (Vaciado/EEFF, Buró de Crédito y Modelo de Precalificación) para continuar.")
     else:
         with st.spinner("Auditando expediente contra normativa CUB y base de Gobierno Corporativo..."):
-            html_extra = file_gob_nuevo.read() if file_gob_nuevo else None
+            gob_extra_bytes = file_gob_nuevo.read() if file_gob_nuevo else None
+            gob_extra_name = file_gob_nuevo.name if file_gob_nuevo else ""
             st.session_state["resultado_auditoria"] = ejecutar_auditoria(
                 file_vaciado.read(),
                 file_vaciado.name,
                 file_buro.read(),
                 file_precalif.read(),
-                tc_usd=tc_usd,
-                html_gob_extra=html_extra,
+                gob_extra_bytes=gob_extra_bytes,
+                gob_extra_name=gob_extra_name,
             )
 
 # ==============================================================================
