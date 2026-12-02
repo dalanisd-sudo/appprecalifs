@@ -3,3 +3,5 @@ openpyxl
 pypdf
 pytesseract
 pillow
+pandas
+python-dateutil
