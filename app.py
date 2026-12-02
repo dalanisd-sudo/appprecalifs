@@ -478,6 +478,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
     opcion_aud_esperada, evidencia_aud = None, ""
     opcion_gob_esperada, evidencia_gob = None, ""
     opcion_acc_esperada, evidencia_acc = None, ""
+    encontrado_vigente_en_base = False
 
     if "Corporativos" in hoja_modelo and ventas_udis >= 54000:
         df_gob = obtener_base_gobierno_corporativo()
@@ -507,12 +508,13 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                 meses_gob = (fecha_ref_dt.year - fecha_doc_gob.year) * 12 + (fecha_ref_dt.month - fecha_doc_gob.month) if pd.notna(fecha_doc_gob) else 0
                 dias_rest = registro_gob.get("Dias_Restantes", None)
 
-                if meses_gob > 18 or (pd.notna(dias_rest) and float(dias_rest) < 0):
+                if (meses_gob > 18 or (pd.notna(dias_rest) and float(dias_rest) < 0)) and not gob_extra_bytes:
                     registrar_error(
                         hoja_modelo, None, None, None,
-                        f"[Gobierno Corporativo VENCIDO] El cuestionario en OnBase fue emitido el {fecha_str_gob} (venció el {fecha_venc_str}, supera los 18 meses CUB); requiere actualización obligatoria."
+                        f"[Gobierno Corporativo VENCIDO] El cuestionario en OnBase fue emitido el {fecha_str_gob} (venció el {fecha_venc_str}, supera los 18 meses CUB); requiere actualización."
                     )
-                else:
+                elif not (meses_gob > 18 or (pd.notna(dias_rest) and float(dias_rest) < 0)):
+                    encontrado_vigente_en_base = True
                     est_txt = str(registro_gob.get("Estatus_Vigencia") or "")
                     if any(k in est_txt for k in ["PRÓXIMO", "CRÍTICO"]):
                         avisos_preventivos.append(
@@ -558,7 +560,7 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                             opcion_acc_esperada = "Un solo grupo o persona tiene menos del 10% de la tenencia accionaria."
                         evidencia_acc = f"participación mayoritaria: {pct_a:.0f}%"
 
-        # Respaldo con .tif o .html si el cuestionario se cargó hoy
+        # Lectura de archivo .tif o .html subido en recuadro 4
         if gob_extra_bytes:
             if gob_extra_name.lower().endswith((".tif", ".tiff")) and OCR_DISPONIBLE:
                 with Image.open(io.BytesIO(gob_extra_bytes)) as img_gob:
@@ -568,17 +570,22 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
                     )
                 if not fecha_str_gob:
                     fecha_str_gob = datetime.now().strftime("%d/%m/%Y")
-                if not opcion_gob_esperada and re.search(r"consejo de administraci[oó]n|administrador [uú]nico|comisario|asamblea", texto_tif_gob, re.IGNORECASE):
+                if re.search(r"consejo de administraci[oó]n|administrador [uú]nico|comisario|asamblea", texto_tif_gob, re.IGNORECASE):
                     opcion_gob_esperada = "La estructura organizacional está alineada con los objetivos del negocio y el entorno de control interno es sólido."
-                    evidencia_gob = "acreditado en cuestionario .tif cargado hoy"
-                if not opcion_acc_esperada and re.search(r"([3-9][4-9]|[4-9]\d|100)\s*%", texto_tif_gob):
+                    evidencia_gob = "acreditado en cuestionario .tif adjunto"
+                if re.search(r"([3-9][4-9]|[4-9]\d|100)\s*%", texto_tif_gob):
                     opcion_acc_esperada = "Un solo grupo o persona tiene más del 33% de la tenencia accionaria."
-                    evidencia_acc = "participación >33% en cuestionario .tif cargado hoy"
+                    evidencia_acc = "participación >33% en cuestionario .tif adjunto"
             else:
                 html_txt = gob_extra_bytes.decode("utf-8", errors="ignore")
                 m_f_h = re.search(r"Fecha\s+Documento[^<]*</[^>]+>\s*<[^>]+>(\d{2}/\d{2}/\d{4})", html_txt, re.IGNORECASE)
                 if m_f_h:
                     fecha_str_gob = m_f_h.group(1)
+        elif not encontrado_vigente_en_base:
+            avisos_preventivos.append(
+                "No se tiene cuestionario vigente de Gobierno Corporativo para este cliente. "
+                "Sube el archivo de OnBase (.tif o .html) en el recuadro 4 para validar los criterios cualitativos."
+            )
 
         if not opcion_aud_esperada and es_dictaminado:
             opcion_aud_esperada = "Estados financieros auditados durante los 2 últimos años."
@@ -833,16 +840,17 @@ def ejecutar_auditoria(bytes_vac, nombre_vac, bytes_buro, bytes_pre, gob_extra_b
 
 
 # ==============================================================================
-# INTERFAZ VISUAL MINIMALISTA PARA EL ANALISTA (SOLO 3 DOCUMENTOS)
+# INTERFAZ VISUAL MINIMALISTA PARA EL ANALISTA (4 RECUADROS EN UNA SOLA FILA)
 # ==============================================================================
 st.title("🛡️ Autocontrol de Precalificación (CUB)")
 st.caption("🔒 **Privacidad garantizada:** Los archivos se procesan exclusivamente en memoria temporal y se eliminan al limpiar la sesión.")
 
 k = st.session_state["uploader_key"]
-col1, col2, col3 = st.columns(3)
+col1, col2, col3, col4 = st.columns(4)
+
 with col1:
     file_vaciado = st.file_uploader(
-        "1️⃣ Vaciado / Estados Financieros",
+        "1️⃣ Vaciado / EEFF",
         type=["xlsx", "xlsm", "pdf"],
         key=f"vac_{k}",
     )
@@ -854,16 +862,16 @@ with col2:
     )
 with col3:
     file_precalif = st.file_uploader(
-        "3️⃣ Modelo de Precalificación",
+        "3️⃣ Modelo Precalificación",
         type=["xlsx", "xlsm"],
         key=f"pre_{k}",
     )
-
-with st.expander("➕ Cuestionario Gobierno Corporativo OnBase (solo si se subió hoy y aún no aparece en la base)"):
+with col4:
     file_gob_nuevo = st.file_uploader(
-        "Cuestionario OnBase (.tif / .html)",
+        "4️⃣ Gob. Corporativo (Opcional)",
         type=["tif", "tiff", "html", "htm"],
         key=f"gob_{k}",
+        help="Súbelo en .tif o .html únicamente si el sistema te indica que no hay registro vigente para este cliente.",
     )
 
 st.markdown("")
@@ -871,7 +879,7 @@ if st.button("🔍 Validar mi Precalificación", type="primary", use_container_w
     if not (file_vaciado and file_buro and file_precalif):
         st.error("⚠️ Sube los 3 documentos obligatorios (Vaciado/EEFF, Buró de Crédito y Modelo de Precalificación) para continuar.")
     else:
-        with st.spinner("Auditando expediente contra normativa CUB y base de Gobierno Corporativo..."):
+        with st.spinner("Auditando expediente contra normativa CUB y Gobierno Corporativo..."):
             gob_extra_bytes = file_gob_nuevo.read() if file_gob_nuevo else None
             gob_extra_name = file_gob_nuevo.name if file_gob_nuevo else ""
             st.session_state["resultado_auditoria"] = ejecutar_auditoria(
